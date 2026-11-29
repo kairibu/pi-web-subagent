@@ -45,7 +45,7 @@ Install the package from git or a local checkout:
 
 ```bash
 # From git (pin a tag/commit for stability)
-pi install git:github.com/<owner>/pi-web-subagents
+pi install git:github.com/kairibu/pi-web-subagents
 
 # Or from a local checkout
 pi install ./pi-web-subagents
@@ -214,8 +214,9 @@ heuristics, so TUI behavior is unchanged. This keeps the patch generic and
 upstream-friendly — it keys on the documented env var, not on any
 repo-specific path.
 
-Background and reproduction steps:
-`opendoor/notes/subagent-extension-pi-web.md`.
+Background and reproduction steps: `notes/subagent-extension-pi-web.md` in the
+`opendoor` research workspace (a separate checkout alongside this repo, not
+part of this package).
 
 **Testing in pi-web:** open a *fresh* session after installing/updating the
 package (extensions load per session). No daemon restart required, though a
