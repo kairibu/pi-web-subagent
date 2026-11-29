@@ -1,4 +1,4 @@
-# pi-web-subagents
+# pi-web-subagent
 
 Subagent tool as a [Pi](https://pi.dev) package: delegate tasks to specialized
 subagents with isolated context windows. Works in the Pi TUI **and** in
