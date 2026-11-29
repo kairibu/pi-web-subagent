@@ -12,7 +12,8 @@
   "files": [
     "extensions",
     "prompts",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "pi": {
     "extensions": [
