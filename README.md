@@ -14,6 +14,7 @@ patched so child `pi` processes resolve to the real CLI inside pi-web.
 - **Isolated context**: Each subagent runs in a separate `pi` process
 - **Streaming output**: See tool calls and progress as they happen
 - **Parallel streaming**: All parallel tasks stream updates simultaneously
+- **Progress display**: Chain step/agent/completed progress, message counts, role breakdowns, grouped tool counts, and latest running activity
 - **Markdown rendering**: Final output rendered with proper formatting (expanded view)
 - **Usage display**: Shows turns, tokens, cost, and context usage inside each subagent result
 - **Abort support**: Ctrl+C propagates to kill subagent processes
@@ -112,15 +113,59 @@ Use a chain: first have scout find the read tool, then have planner suggest impr
 ## Output Display
 
 **Collapsed view** (default):
-- Status icon (✓/✗/⏳) and agent name
-- Last 5-10 items (tool calls and text)
-- Usage stats: `3 turns ↑input ↓output RcacheRead WcacheWrite $cost ctx:contextTokens model`
+- Status icon (✓/✗/⏳/?), agent name, and consistent status badges across single, chain, and parallel children; agent source is shown in single-agent headers
+- Chain progress: current step of the configured total, current agent, and completed count
+- Per-child and aggregate message counts (`3 msgs`, distinct from `turns` in usage stats) and compact grouped tool counts (`tools: read×2, grep×1`)
+- Latest running activity for active children (pending/starting/waiting/waiting for tool results, requested/executing tool calls, or the latest assistant text), with active history calls annotated `[requested]`/`[executing]`
+- Last 5-10 items (tool calls and text; history limits are unchanged)
+- Usage stats where applicable: `3 turns ↑input ↓output RcacheRead WcacheWrite $cost ctx:contextTokens model`
 
 **Expanded view** (Ctrl+O):
 - Full task text
+- Expanded message role breakdown (`3 msgs (1 user, 1 assistant, 1 tool result)`) and grouped tool counts, both per child and in aggregate
+- Running activity for children that are still pending or running, including while parallel tasks stream
 - All tool calls with formatted arguments
 - Final output rendered as Markdown
 - Per-task usage (for chain/parallel)
+
+**Progress display examples**:
+```text
+# Collapsed chain with step 2 of 3 running (totalSteps from the chain definition)
+⏳ chain Step 2/3: planner (running) · 1/3 completed · 7 msgs · tools: read×2, grep×2
+
+─── Step 1/3: scout ✓ · 5 msgs · tools: read×1, grep×1
+...
+─── Step 2/3: planner ⏳ [running] · 2 msgs · tools: read×1, grep×1
+Activity: executing read×1 · requested grep×1
+→ read ~/repo/src/auth.ts:1-40 [executing]
+→ grep /session/ in src [requested]
+
+# Collapsed failed or aborted chain
+✗ chain Step 2/3: planner (failed) · 1/3 completed · 7 msgs · tools: read×2, grep×2
+✗ chain Step 2/3: planner (aborted) · 1/3 completed · 2 msgs ...
+
+# Expanded aggregate and per-child breakdowns
+⏳ chain Step 2/3: planner (running) · 1/3 completed
+7 msgs (2 user, 3 assistant, 2 tool results) · tools: read×2, grep×2
+─── Step 1/3: scout ✓
+5 msgs (1 user, 2 assistant, 2 tool results) · tools: read×1, grep×1
+
+# Running activity states
+Activity: pending                   # child is queued and has not started
+Activity: starting                  # process started, no finalized message yet
+Activity: waiting for model         # tool result/user message received, next response pending
+Activity: waiting for tool results  # tool_execution_end seen, finalized toolResult message pending
+Activity: requested $ ...           # assistant requested a call not visible in history, no execution start seen
+Activity: executing $ ...           # call not visible in history, matched its tool_execution_start by id
+```
+
+**Progress data rules**:
+- Message counts use `messages.length` (captured user, assistant, and tool-result messages from `message_end`) and stay distinct from `usage.turns` (assistant turns). Message counts are always shown; usage stats (including turns) are rendered where available: per child in single mode, per child and total in expanded chain/parallel views, as a total in collapsed chain mode, and as a total in collapsed parallel mode once no task is still pending or running.
+- Tool counts group assistant `toolCall` blocks by tool name. Tool result content is never shown or counted as activity.
+- Outstanding tool calls are matched to `toolResult` messages by tool call ID, so completed calls are not shown as running and duplicate call IDs are counted once (though full tool-call history still shows every display item). Tool state is isolated per child.
+- Activity is derived from finalized `message_end` messages; thinking blocks, whitespace-only text, and raw tool results are ignored. `tool_execution_start`/`tool_execution_end` events only refine activity state: start marks an outstanding call `executing`, end removes it from requested/executing activity while its finalized `toolResult` message is still pending, and the result message marks it complete for activity. Execution end and receipt of the tool-result message are separate events and can be separated by a meaningful interval; during that interval only ended calls show `waiting for tool results`.
+- Activity text is deduplicated against the visible history window using the same collapsed text previews (last 10 items in single mode, last 5 per child in chain/parallel), and against rendered final output in expanded view. When a call's arguments are already visible in history, activity uses compact `tool×count` labels and the history line carries `[executing]`/`[requested]`; calls outside the visible window still show their formatted arguments in activity.
+- Chain details store `totalSteps` from the configured chain length, so running, failed, and aborted chains show the current step out of the full total. Legacy details without `totalSteps` fall back to the number of known results.
 
 **Parallel mode streaming**:
 - Shows all tasks with live status (⏳ running, ✓ done, ✗ failed)
@@ -232,9 +277,12 @@ restart is the safe option.
 
 ## Limitations
 
-- Output truncated to last 10 items in collapsed view (expand to see all)
+- Output truncated to last 10 items in collapsed view (expand to see all); parallel/chain collapsed views keep the last 5 items per child
 - Single and chain output is capped at 50 KB/2,000 lines; full results remain in tool details
 - Parallel output keeps a separate 50 KB budget per task, allowing up to roughly 400 KB across eight tasks
 - Child usage is displayed in tool details but is not added to the calling session's usage totals
 - Agents are snapshotted from each task's effective cwd when the tool invocation starts; relative task cwd values resolve from the session cwd
 - Parallel mode limited to 8 tasks, 4 concurrent
+- Progress activity is based on finalized `message_end` messages, not streaming token deltas, so it updates per completed message rather than per token; thinking and raw tool output are intentionally excluded
+- Tool counts count assistant tool-call requests by name, not execution outcomes. An outstanding request is matched to a tool result by ID; without `tool_execution_start` metadata it is shown as `requested` rather than `executing`. A call whose execution ended but whose finalized tool result has not arrived is not shown as requested or executing; it is counted as an unfinished request until the result arrives or the run ends
+- Legacy persisted details without `totalSteps` can only show the steps known from `results`; a chain that stopped early in an older version cannot recover its original total from details alone. Legacy child results without a recognizable status derive `completed`/`failed`/`aborted` from exit, signal, and error evidence when possible, otherwise render with a neutral `unknown` icon and badge

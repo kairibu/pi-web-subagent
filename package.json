@@ -30,6 +30,10 @@
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/subagent-display.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
   "devDependencies": {
     "@types/node": "*",
     "typescript": "^5.9.0"

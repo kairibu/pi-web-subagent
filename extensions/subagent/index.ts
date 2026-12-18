@@ -38,6 +38,7 @@ import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
 const COLLAPSED_ITEM_COUNT = 10;
+const COLLAPSED_MULTI_ITEM_COUNT = 5;
 const PER_TASK_OUTPUT_CAP = 50 * 1024;
 const TRUNCATION_NOTICE_RESERVE = 256;
 
@@ -150,6 +151,7 @@ interface UsageStats {
 }
 
 type ChildStatus = "pending" | "running" | "completed" | "failed" | "aborted";
+type DisplayStatus = ChildStatus | "unknown";
 
 interface SingleResult {
 	agent: string;
@@ -165,12 +167,18 @@ interface SingleResult {
 	errorMessage?: string;
 	terminationSignal?: NodeJS.Signals;
 	step?: number;
+	/** Tool call ids currently executing (from tool_execution_start), for display activity only. */
+	executingToolCallIds?: string[];
+	/** Tool call ids whose execution ended (tool_execution_end) but whose finalized toolResult message has not arrived, for display activity only. */
+	executionEndedToolCallIds?: string[];
 }
 
 interface SubagentDetails {
 	mode: "single" | "parallel" | "chain";
 	results: SingleResult[];
 	isError: boolean;
+	/** Configured chain length, including steps that have not started yet (optional for legacy details). */
+	totalSteps?: number;
 }
 
 function getFinalOutput(messages: Message[]): string {
@@ -185,8 +193,42 @@ function getFinalOutput(messages: Message[]): string {
 	return "";
 }
 
+function isFailedStatus(status: DisplayStatus): boolean {
+	return status === "failed" || status === "aborted";
+}
+
 function isFailedResult(result: SingleResult): boolean {
-	return result.status === "failed" || result.status === "aborted";
+	return isFailedStatus(result.status);
+}
+
+/**
+ * Persisted details from older versions may omit status. Keep known statuses
+ * authoritative, derive an obvious failed/aborted/completed state from exit and
+ * error evidence when missing, and otherwise fall back to a neutral "unknown"
+ * instead of guessing aborted or completed.
+ */
+function resolveChildStatus(result: SingleResult): DisplayStatus {
+	const rawStatus = (result as { status?: unknown }).status;
+	if (
+		rawStatus === "pending" ||
+		rawStatus === "running" ||
+		rawStatus === "completed" ||
+		rawStatus === "failed" ||
+		rawStatus === "aborted"
+	) {
+		return rawStatus;
+	}
+	if (result.stopReason === "aborted") return "aborted";
+	if (
+		result.stopReason === "error" ||
+		Boolean(result.errorMessage?.trim()) ||
+		Boolean(result.terminationSignal) ||
+		(typeof result.exitCode === "number" && result.exitCode !== 0)
+	) {
+		return "failed";
+	}
+	if (result.exitCode === 0) return "completed";
+	return "unknown";
 }
 
 function getFailureEvidence(result: SingleResult): string {
@@ -244,19 +286,213 @@ function truncateModelOutput(output: string): string {
 	return body.content ? `${body.content}\n\n${notice}` : notice;
 }
 
-type DisplayItem = { type: "text"; text: string } | { type: "toolCall"; name: string; args: Record<string, any> };
+type DisplayItem =
+	| { type: "text"; text: string }
+	| { type: "toolCall"; id: string; name: string; args: Record<string, any> };
 
-function getDisplayItems(messages: Message[]): DisplayItem[] {
-	const items: DisplayItem[] = [];
-	for (const msg of messages) {
-		if (msg.role === "assistant") {
-			for (const part of msg.content) {
-				if (part.type === "text") items.push({ type: "text", text: part.text });
-				else if (part.type === "toolCall") items.push({ type: "toolCall", name: part.name, args: part.arguments });
+interface MessageRoleCounts {
+	total: number;
+	user: number;
+	assistant: number;
+	toolResult: number;
+	other: number;
+}
+
+interface ToolCallInfo {
+	id: string;
+	name: string;
+	args: Record<string, any>;
+}
+
+interface ChildMessageSummary {
+	displayItems: DisplayItem[];
+	finalOutput: string;
+	roles: MessageRoleCounts;
+	toolCalls: ToolCallInfo[];
+	toolCounts: Array<[string, number]>;
+	completedToolCallIds: Set<string>;
+	latestAssistantText: string;
+	latestAssistantTextIndex: number;
+	latestToolResultIndex: number;
+	latestUserIndex: number;
+}
+
+type ChildActivity =
+	| { type: "pending" }
+	| { type: "starting" }
+	| { type: "waiting" }
+	| { type: "finalizing" }
+	| { type: "text"; text: string }
+	| { type: "tools"; executing: ToolCallInfo[]; requested: ToolCallInfo[] };
+
+function normalizeActivityText(text: string): string {
+	return text.trim().replace(/\s+/g, " ");
+}
+
+function collapsedTextPreview(text: string): string {
+	return text.split("\n").slice(0, 3).join("\n");
+}
+
+function previewActivityText(text: string, maxLength = 80): string {
+	const normalized = normalizeActivityText(text);
+	if (normalized.length <= maxLength) return normalized;
+	return `${normalized.slice(0, maxLength - 3)}...`;
+}
+
+/**
+ * One linear pass over a child's finalized message_end messages.
+ * Display history, final output, role counts, grouped tool counts, and call/result
+ * matching all come from this shared summary (computed once per child per render).
+ */
+function summarizeMessages(messages: Message[]): ChildMessageSummary {
+	const displayItems: DisplayItem[] = [];
+	const roles: MessageRoleCounts = {
+		total: messages.length,
+		user: 0,
+		assistant: 0,
+		toolResult: 0,
+		other: 0,
+	};
+	const toolCalls: ToolCallInfo[] = [];
+	const toolCountMap = new Map<string, number>();
+	const seenToolCallIds = new Set<string>();
+	const completedToolCallIds = new Set<string>();
+	let finalOutput = "";
+	let latestAssistantText = "";
+	let latestAssistantTextIndex = -1;
+	let latestToolResultIndex = -1;
+	let latestUserIndex = -1;
+
+	for (let i = 0; i < messages.length; i++) {
+		const msg = messages[i];
+		if (msg.role === "user") {
+			roles.user++;
+			latestUserIndex = i;
+			continue;
+		}
+		if (msg.role === "toolResult") {
+			roles.toolResult++;
+			latestToolResultIndex = i;
+			if (msg.toolCallId) completedToolCallIds.add(msg.toolCallId);
+			// Tool result content/details are intentionally ignored for progress activity.
+			continue;
+		}
+		if (msg.role !== "assistant") {
+			// System and any legacy/custom message roles count as other.
+			roles.other++;
+			continue;
+		}
+
+		roles.assistant++;
+		let capturedFinalForMessage = false;
+		for (const part of msg.content) {
+			if (part.type === "text") {
+				displayItems.push({ type: "text", text: part.text });
+				if (!capturedFinalForMessage) {
+					finalOutput = part.text;
+					capturedFinalForMessage = true;
+				}
+				const normalized = normalizeActivityText(part.text);
+				if (normalized) {
+					latestAssistantText = normalized;
+					latestAssistantTextIndex = i;
+				}
+			} else if (part.type === "toolCall") {
+				const args = part.arguments ?? {};
+				const callId = part.id ?? "";
+				displayItems.push({ type: "toolCall", id: callId, name: part.name, args });
+				if (callId && seenToolCallIds.has(callId)) continue;
+				if (callId) seenToolCallIds.add(callId);
+				toolCalls.push({ id: callId, name: part.name, args });
+				toolCountMap.set(part.name, (toolCountMap.get(part.name) ?? 0) + 1);
 			}
+			// Thinking blocks are intentionally ignored for progress and history.
 		}
 	}
-	return items;
+
+	return {
+		displayItems,
+		finalOutput,
+		roles,
+		toolCalls,
+		toolCounts: Array.from(toolCountMap.entries()),
+		completedToolCallIds,
+		latestAssistantText,
+		latestAssistantTextIndex,
+		latestToolResultIndex,
+		latestUserIndex,
+	};
+}
+
+function buildChildActivity(
+	result: SingleResult,
+	summary: ChildMessageSummary,
+	status: DisplayStatus = resolveChildStatus(result),
+): ChildActivity | undefined {
+	if (status === "pending") return { type: "pending" };
+	if (status !== "running") return undefined;
+
+	const executionEndedIds = new Set(result.executionEndedToolCallIds ?? []);
+	const incompleteCalls = summary.toolCalls.filter((call) => !summary.completedToolCallIds.has(call.id));
+	const outstanding = incompleteCalls.filter((call) => !executionEndedIds.has(call.id));
+	if (outstanding.length > 0) {
+		const executingIds = new Set(result.executingToolCallIds ?? []);
+		return {
+			type: "tools",
+			executing: outstanding.filter((call) => executingIds.has(call.id)),
+			requested: outstanding.filter((call) => !executingIds.has(call.id)),
+		};
+	}
+	if (incompleteCalls.length > 0) return { type: "finalizing" };
+	if (
+		summary.latestAssistantText &&
+		summary.latestAssistantTextIndex > summary.latestToolResultIndex &&
+		summary.latestAssistantTextIndex > summary.latestUserIndex
+	) {
+		return { type: "text", text: summary.latestAssistantText };
+	}
+	if (summary.roles.total === 0) return { type: "starting" };
+	return { type: "waiting" };
+}
+
+function sumRoleCounts(summaries: ChildMessageSummary[]): MessageRoleCounts {
+	const total: MessageRoleCounts = { total: 0, user: 0, assistant: 0, toolResult: 0, other: 0 };
+	for (const summary of summaries) {
+		total.total += summary.roles.total;
+		total.user += summary.roles.user;
+		total.assistant += summary.roles.assistant;
+		total.toolResult += summary.roles.toolResult;
+		total.other += summary.roles.other;
+	}
+	return total;
+}
+
+function sumToolCounts(summaries: ChildMessageSummary[]): Array<[string, number]> {
+	const totals = new Map<string, number>();
+	for (const summary of summaries) {
+		for (const [name, count] of summary.toolCounts) {
+			totals.set(name, (totals.get(name) ?? 0) + count);
+		}
+	}
+	return Array.from(totals.entries());
+}
+
+function formatMessageCount(roles: MessageRoleCounts, includeBreakdown: boolean): string {
+	const noun = roles.total === 1 ? "msg" : "msgs";
+	let text = `${roles.total} ${noun}`;
+	if (includeBreakdown) {
+		const parts: string[] = [];
+		if (roles.user > 0) parts.push(`${roles.user} user`);
+		if (roles.assistant > 0) parts.push(`${roles.assistant} assistant`);
+		if (roles.toolResult > 0) parts.push(`${roles.toolResult} tool result${roles.toolResult === 1 ? "" : "s"}`);
+		if (roles.other > 0) parts.push(`${roles.other} other`);
+		if (parts.length > 0) text += ` (${parts.join(", ")})`;
+	}
+	return text;
+}
+
+function formatToolCountGroup(counts: Array<[string, number]>): string {
+	return counts.map(([name, count]) => `${name}×${count}`).join(", ");
 }
 
 async function mapWithConcurrencyLimit<TIn, TOut>(
@@ -372,6 +608,99 @@ function createUnstartedResult(
 	};
 }
 
+function removeToolCallId(ids: string[] | undefined, callId: string): string[] | undefined {
+	if (!ids?.includes(callId)) return ids;
+	const remaining = ids.filter((id) => id !== callId);
+	return remaining.length > 0 ? remaining : undefined;
+}
+
+function setOptionalToolCallIds(result: SingleResult, field: "executingToolCallIds" | "executionEndedToolCallIds", ids: string[] | undefined): void {
+	if (ids) result[field] = ids;
+	else delete result[field];
+}
+
+/**
+ * Apply one child JSON event that affects display state. Returns true when the
+ * render-relevant state changed so the caller can emit an update.
+ *
+ * Tool execution completion (tool_execution_end) and receipt of the finalized
+ * tool-result message (message_end role toolResult) are distinct events in Pi's
+ * parallel tool loop. Execution-ended ids are tracked separately so a finished
+ * call is not shown as requested again before its result message arrives.
+ * Message counts still come exclusively from finalized message_end messages.
+ */
+export function applyChildSessionEvent(result: SingleResult, event: JsonAgentSessionEvent): boolean {
+	if (event.type === "tool_execution_start") {
+		const callId = event.toolCallId;
+		if (!callId) return false;
+		let changed = false;
+		if (!result.executingToolCallIds?.includes(callId)) {
+			setOptionalToolCallIds(result, "executingToolCallIds", [...(result.executingToolCallIds ?? []), callId]);
+			changed = true;
+		}
+		const remainingEnded = removeToolCallId(result.executionEndedToolCallIds, callId);
+		if (remainingEnded !== result.executionEndedToolCallIds) {
+			setOptionalToolCallIds(result, "executionEndedToolCallIds", remainingEnded);
+			changed = true;
+		}
+		return changed;
+	}
+	if (event.type === "tool_execution_end") {
+		const callId = event.toolCallId;
+		if (!callId) return false;
+		let changed = false;
+		const remainingExecuting = removeToolCallId(result.executingToolCallIds, callId);
+		if (remainingExecuting !== result.executingToolCallIds) {
+			setOptionalToolCallIds(result, "executingToolCallIds", remainingExecuting);
+			changed = true;
+		}
+		if (!result.executionEndedToolCallIds?.includes(callId)) {
+			setOptionalToolCallIds(result, "executionEndedToolCallIds", [
+				...(result.executionEndedToolCallIds ?? []),
+				callId,
+			]);
+			changed = true;
+		}
+		return changed;
+	}
+	if (event.type !== "message_end") return false;
+	const eventMessage = event.message;
+	if (
+		eventMessage.role !== "user" &&
+		eventMessage.role !== "assistant" &&
+		eventMessage.role !== "toolResult"
+	) {
+		return false;
+	}
+	const message = eventMessage as Message;
+	result.messages.push(message);
+	if (message.role === "assistant") {
+		result.usage.turns++;
+		result.usage.input += message.usage.input;
+		result.usage.output += message.usage.output;
+		result.usage.cacheRead += message.usage.cacheRead;
+		result.usage.cacheWrite += message.usage.cacheWrite;
+		result.usage.cost += message.usage.cost.total;
+		result.usage.contextTokens = message.usage.totalTokens;
+		if (!result.model) result.model = message.model;
+		result.stopReason = message.stopReason;
+		result.errorMessage = message.errorMessage;
+	} else if (message.role === "toolResult") {
+		const callId = message.toolCallId;
+		if (callId) {
+			const remainingExecuting = removeToolCallId(result.executingToolCallIds, callId);
+			if (remainingExecuting !== result.executingToolCallIds) {
+				setOptionalToolCallIds(result, "executingToolCallIds", remainingExecuting);
+			}
+			const remainingEnded = removeToolCallId(result.executionEndedToolCallIds, callId);
+			if (remainingEnded !== result.executionEndedToolCallIds) {
+				setOptionalToolCallIds(result, "executionEndedToolCallIds", remainingEnded);
+			}
+		}
+	}
+	return true;
+}
+
 async function runSingleAgent(
 	dispatchDefaults: DispatchDefaults,
 	resolvedAgent: ResolvedAgent,
@@ -463,30 +792,7 @@ async function runSingleAgent(
 				} catch {
 					return;
 				}
-				if (event.type !== "message_end") return;
-				const eventMessage = event.message;
-				if (
-					eventMessage.role !== "user" &&
-					eventMessage.role !== "assistant" &&
-					eventMessage.role !== "toolResult"
-				) {
-					return;
-				}
-				const message = eventMessage as Message;
-				currentResult.messages.push(message);
-				if (message.role === "assistant") {
-					currentResult.usage.turns++;
-					currentResult.usage.input += message.usage.input;
-					currentResult.usage.output += message.usage.output;
-					currentResult.usage.cacheRead += message.usage.cacheRead;
-					currentResult.usage.cacheWrite += message.usage.cacheWrite;
-					currentResult.usage.cost += message.usage.cost.total;
-					currentResult.usage.contextTokens = message.usage.totalTokens;
-					if (!currentResult.model) currentResult.model = message.model;
-					currentResult.stopReason = message.stopReason;
-					currentResult.errorMessage = message.errorMessage;
-				}
-				emitUpdate();
+				if (applyChildSessionEvent(currentResult, event)) emitUpdate();
 			};
 
 			let proc: ReturnType<typeof spawn>;
@@ -639,7 +945,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const agentScope: AgentScope = params.agentScope ?? "user";
+			const agentScope: AgentScope = (params.agentScope ?? "user") as AgentScope;
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
@@ -655,11 +961,17 @@ export default function (pi: ExtensionAPI) {
 
 			const makeDetails =
 				(mode: "single" | "parallel" | "chain", forceError = false) =>
-				(results: SingleResult[]): SubagentDetails => ({
-					mode,
-					results,
-					isError: forceError || results.some(isFailedResult),
-				});
+				(results: SingleResult[]): SubagentDetails => {
+					const details: SubagentDetails = {
+						mode,
+						results,
+						isError: forceError || results.some(isFailedResult),
+					};
+					if (mode === "chain" && params.chain && params.chain.length > 0) {
+						details.totalSteps = params.chain.length;
+					}
+					return details;
+				};
 
 			if (modeCount !== 1) {
 				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
@@ -909,7 +1221,7 @@ export default function (pi: ExtensionAPI) {
 		},
 
 		renderCall(args, theme, _context) {
-			const scope: AgentScope = args.agentScope ?? "user";
+			const scope: AgentScope = (args.agentScope ?? "user") as AgentScope;
 			if (args.chain && args.chain.length > 0) {
 				let text =
 					theme.fg("toolTitle", theme.bold("subagent ")) +
@@ -961,49 +1273,231 @@ export default function (pi: ExtensionAPI) {
 
 			const mdTheme = getMarkdownTheme();
 
-			const renderDisplayItems = (items: DisplayItem[], limit?: number) => {
-				const toShow = limit ? items.slice(-limit) : items;
-				const skipped = limit && items.length > limit ? items.length - limit : 0;
+			const getVisibleHistoryItems = (items: DisplayItem[], limit?: number): DisplayItem[] => {
+				if (limit !== undefined && limit > 0) return items.slice(-limit);
+				return items;
+			};
+
+			type CallState = "executing" | "requested";
+			const getCallStates = (activity: ChildActivity | undefined): Map<string, CallState> => {
+				const states = new Map<string, CallState>();
+				if (activity?.type !== "tools") return states;
+				for (const call of activity.executing) {
+					if (call.id) states.set(call.id, "executing");
+				}
+				for (const call of activity.requested) {
+					if (call.id) states.set(call.id, "requested");
+				}
+				return states;
+			};
+
+			const formatToolCallLine = (
+				item: Extract<DisplayItem, { type: "toolCall" }>,
+				callStates?: Map<string, CallState>,
+			): string => {
+				let line = theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme));
+				const state = item.id ? callStates?.get(item.id) : undefined;
+				if (state === "executing") line += ` ${theme.fg("warning", "[executing]")}`;
+				else if (state === "requested") line += ` ${theme.fg("muted", "[requested]")}`;
+				return line;
+			};
+
+			const renderDisplayItems = (
+				items: DisplayItem[],
+				limit?: number,
+				callStates?: Map<string, CallState>,
+			): string => {
+				const toShow = getVisibleHistoryItems(items, limit);
+				const skipped = items.length - toShow.length;
 				let text = "";
 				if (skipped > 0) text += theme.fg("muted", `... ${skipped} earlier items\n`);
 				for (const item of toShow) {
 					if (item.type === "text") {
-						const preview = expanded ? item.text : item.text.split("\n").slice(0, 3).join("\n");
+						const preview = expanded ? item.text : collapsedTextPreview(item.text);
 						text += `${theme.fg("toolOutput", preview)}\n`;
 					} else {
-						text += `${theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme))}\n`;
+						text += `${formatToolCallLine(item, callStates)}\n`;
 					}
 				}
 				return text.trimEnd();
 			};
 
-			const resultIcon = (child: SingleResult): string => {
-				if (child.status === "pending" || child.status === "running") {
+			const resultIcon = (status: DisplayStatus): string => {
+				if (status === "pending" || status === "running") {
 					return theme.fg("warning", "⏳");
 				}
-				if (isFailedResult(child)) return theme.fg("error", "✗");
-				return theme.fg("success", "✓");
+				if (isFailedStatus(status)) return theme.fg("error", "✗");
+				if (status === "completed") return theme.fg("success", "✓");
+				return theme.fg("muted", "?");
+			};
+
+			const resultStatusBadge = (child: SingleResult, status: DisplayStatus): string => {
+				if (status === "completed") return "";
+				if (status === "pending" || status === "running") {
+					return ` ${theme.fg("warning", `[${status}]`)}`;
+				}
+				if (status === "failed") {
+					const statusText =
+						child.stopReason && child.stopReason !== "error" && child.stopReason !== "failed"
+							? `failed (${child.stopReason})`
+							: "failed";
+					return ` ${theme.fg("error", `[${statusText}]`)}`;
+				}
+				if (status === "aborted") {
+					const statusText =
+						child.stopReason && child.stopReason !== "aborted" ? `aborted (${child.stopReason})` : "aborted";
+					return ` ${theme.fg("error", `[${statusText}]`)}`;
+				}
+				return ` ${theme.fg("muted", "[unknown]")}`;
+			};
+
+			// Shared linear summary: exactly once per child per render.
+			const childViews = details.results.map((child) => {
+				const status = resolveChildStatus(child);
+				const summary = summarizeMessages(child.messages);
+				return { result: child, status, summary, activity: buildChildActivity(child, summary, status) };
+			});
+
+			const formatMeta = (
+				roles: MessageRoleCounts,
+				toolCounts: Array<[string, number]>,
+				includeBreakdown: boolean,
+			): string => {
+				const parts = [formatMessageCount(roles, includeBreakdown)];
+				if (toolCounts.length > 0) parts.push(`tools: ${formatToolCountGroup(toolCounts)}`);
+				return theme.fg("dim", parts.join(" · "));
+			};
+			const childMeta = (view: (typeof childViews)[number], includeBreakdown: boolean) =>
+				formatMeta(view.summary.roles, view.summary.toolCounts, includeBreakdown);
+
+			const formatActivityCalls = (calls: ToolCallInfo[]): string => {
+				const shown = calls.slice(0, 2).map((call) => formatToolCall(call.name, call.args, theme.fg.bind(theme)));
+				const suffix = calls.length > shown.length ? theme.fg("dim", ` (+${calls.length - shown.length} more)`) : "";
+				return shown.join(theme.fg("dim", ", ")) + suffix;
+			};
+
+			const renderActivityLine = (
+				view: (typeof childViews)[number],
+				options: { expanded: boolean; finalOutputRendered: boolean; historyLimit?: number },
+			): string | undefined => {
+				const activity = view.activity;
+				if (!activity) return undefined;
+				const prefix = theme.fg("dim", "Activity: ");
+				if (activity.type === "pending") return prefix + theme.fg("muted", "pending");
+				if (activity.type === "starting") return prefix + theme.fg("muted", "starting");
+				if (activity.type === "waiting") return prefix + theme.fg("muted", "waiting for model");
+				if (activity.type === "finalizing") return prefix + theme.fg("muted", "waiting for tool results");
+				if (activity.type === "text") {
+					if (options.finalOutputRendered && normalizeActivityText(view.summary.finalOutput) === activity.text) {
+						return undefined;
+					}
+					if (!options.expanded) {
+						const visible = getVisibleHistoryItems(view.summary.displayItems, options.historyLimit);
+						const visibleTextPreviews = visible
+							.filter((item): item is Extract<DisplayItem, { type: "text" }> => item.type === "text")
+							.map((item) => normalizeActivityText(collapsedTextPreview(item.text)));
+						if (visibleTextPreviews.includes(activity.text)) return undefined;
+					}
+					return `${prefix}${theme.fg("muted", "assistant")} ${theme.fg("toolOutput", previewActivityText(activity.text))}`;
+				}
+				const historyLimit = options.expanded ? undefined : options.historyLimit;
+				const visibleItems = getVisibleHistoryItems(view.summary.displayItems, historyLimit);
+				const visibleCallIds = new Set(
+					visibleItems
+						.filter((item): item is Extract<DisplayItem, { type: "toolCall" }> => item.type === "toolCall")
+						.map((item) => item.id)
+						.filter((id): id is string => Boolean(id)),
+				);
+				const formatActivityGroup = (calls: ToolCallInfo[], label: string, color: "warning" | "muted"): string => {
+					const visibleCalls = calls.filter((call) => call.id && visibleCallIds.has(call.id));
+					const hiddenCalls = calls.filter((call) => !(call.id && visibleCallIds.has(call.id)));
+					const pieces: string[] = [];
+					if (visibleCalls.length > 0) {
+						const counts = new Map<string, number>();
+						for (const call of visibleCalls) {
+							counts.set(call.name, (counts.get(call.name) ?? 0) + 1);
+						}
+						const compact = Array.from(counts.entries())
+							.map(([name, count]) => `${name}×${count}`)
+							.join(", ");
+						pieces.push(theme.fg("muted", compact));
+					}
+					if (hiddenCalls.length > 0) pieces.push(formatActivityCalls(hiddenCalls));
+					return `${theme.fg(color, label)} ${pieces.join(theme.fg("dim", ", "))}`;
+				};
+				const parts: string[] = [];
+				if (activity.executing.length > 0) {
+					parts.push(formatActivityGroup(activity.executing, "executing", "warning"));
+				}
+				if (activity.requested.length > 0) {
+					parts.push(formatActivityGroup(activity.requested, "requested", "muted"));
+				}
+				return prefix + parts.join(theme.fg("dim", " · "));
+			};
+
+			const appendCollapsedDiagnostics = (text: string, view: (typeof childViews)[number]): string => {
+				const r = view.result;
+				if (isFailedStatus(view.status) && r.errorMessage)
+					text += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
+				if (r.terminationSignal)
+					text += `\n${theme.fg("error", `Signal: ${r.terminationSignal}`)}`;
+				if (r.stderr.trim()) text += `\n${theme.fg("error", `stderr: ${r.stderr.trim()}`)}`;
+				return text;
+			};
+
+			const appendChildSummary = (
+				text: string,
+				view: (typeof childViews)[number],
+				options: { expanded: boolean; finalOutputRendered: boolean; historyLimit?: number },
+			): string => {
+				const activityLine = renderActivityLine(view, options);
+				const failed = isFailedStatus(view.status);
+				const r = view.result;
+				if (activityLine) text += `\n${activityLine}`;
+				text = appendCollapsedDiagnostics(text, view);
+				const hasDiagnostics =
+					(failed && Boolean(r.errorMessage)) || Boolean(r.terminationSignal) || Boolean(r.stderr.trim());
+				if (view.summary.displayItems.length === 0) {
+					if (!activityLine && !hasDiagnostics) {
+						const summary = failed ? getFailureSummary(r) : "(no output)";
+						text += `\n${theme.fg(failed ? "error" : "muted", summary)}`;
+					}
+				} else {
+					text += `\n${renderDisplayItems(
+						view.summary.displayItems,
+						options.expanded ? undefined : options.historyLimit,
+						getCallStates(view.activity),
+					)}`;
+				}
+				return text;
 			};
 
 			if (details.mode === "single" && details.results.length === 1) {
-				const r = details.results[0];
-				const isError = isFailedResult(r);
-				const isRunning = r.status === "pending" || r.status === "running";
-				const icon = resultIcon(r);
-				const displayItems = getDisplayItems(r.messages);
-				const finalOutput = getFinalOutput(r.messages);
+				const view = childViews[0];
+				const r = view.result;
+				const status = view.status;
+				const isError = isFailedStatus(status);
+				const icon = resultIcon(status);
+				const displayItems = view.summary.displayItems;
+				const finalOutput = view.summary.finalOutput;
+				const statusBadge = resultStatusBadge(r, status);
 
 				if (expanded) {
 					const container = new Container();
-					let header = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
-					if (isRunning) header += ` ${theme.fg("warning", `[${r.status}]`)}`;
-					else if (isError) header += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
+					const header = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}${statusBadge}`;
 					container.addChild(new Text(header, 0, 0));
+					container.addChild(new Text(childMeta(view, true), 0, 0));
+					const expandedActivity = renderActivityLine(view, {
+						expanded: true,
+						finalOutputRendered: Boolean(finalOutput),
+					});
+					if (expandedActivity) container.addChild(new Text(expandedActivity, 0, 0));
 					if (isError && r.errorMessage)
 						container.addChild(new Text(theme.fg("error", `Error: ${r.errorMessage}`), 0, 0));
 					if (r.terminationSignal)
 						container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
-					if (r.stderr.trim()) container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
+					if (r.stderr.trim())
+						container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
 					container.addChild(new Spacer(1));
 					container.addChild(new Text(theme.fg("muted", "─── Task ───"), 0, 0));
 					container.addChild(new Text(theme.fg("dim", r.task), 0, 0));
@@ -1012,15 +1506,11 @@ export default function (pi: ExtensionAPI) {
 					if (displayItems.length === 0 && !finalOutput) {
 						container.addChild(new Text(theme.fg("muted", "(no output)"), 0, 0));
 					} else {
+						const callStates = getCallStates(view.activity);
 						for (const item of displayItems) {
-							if (item.type === "toolCall")
-								container.addChild(
-									new Text(
-										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
-										0,
-										0,
-									),
-								);
+							if (item.type === "toolCall") {
+								container.addChild(new Text(formatToolCallLine(item, callStates), 0, 0));
+							}
 						}
 						if (finalOutput) {
 							container.addChild(new Spacer(1));
@@ -1035,13 +1525,28 @@ export default function (pi: ExtensionAPI) {
 					return container;
 				}
 
-				let text = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
-				if (isRunning) text += ` ${theme.fg("warning", `[${r.status}]`)}`;
-				else if (isError) text += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
-				if (isError && r.errorMessage) text += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
-				else if (displayItems.length === 0) text += `\n${theme.fg("muted", "(no output)")}`;
-				else {
-					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
+				const activityLine = renderActivityLine(view, {
+					expanded: false,
+					finalOutputRendered: false,
+					historyLimit: COLLAPSED_ITEM_COUNT,
+				});
+				let text = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}${statusBadge}`;
+				text += ` · ${childMeta(view, false)}`;
+				if (activityLine) text += `\n${activityLine}`;
+				text = appendCollapsedDiagnostics(text, view);
+				const hasDiagnostics =
+					(isError && Boolean(r.errorMessage)) || Boolean(r.terminationSignal) || Boolean(r.stderr.trim());
+				if (displayItems.length === 0) {
+					if (!activityLine && !hasDiagnostics) {
+						if (isError) text += `\n${theme.fg("error", getFailureSummary(r))}`;
+						else text += `\n${theme.fg("muted", "(no output)")}`;
+					}
+				} else {
+					text += `\n${renderDisplayItems(
+						displayItems,
+						COLLAPSED_ITEM_COUNT,
+						getCallStates(view.activity),
+					)}`;
 					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 				}
 				const usageStr = formatUsageStats(r.usage, r.model);
@@ -1049,35 +1554,104 @@ export default function (pi: ExtensionAPI) {
 				return new Text(text, 0, 0);
 			}
 
-			const aggregateUsage = (results: SingleResult[]): UsageStats => {
-				const total: UsageStats = {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					cost: 0,
-					contextTokens: 0,
-					turns: 0,
-				};
-				for (const result of results) {
-					total.input += result.usage.input;
-					total.output += result.usage.output;
-					total.cacheRead += result.usage.cacheRead;
-					total.cacheWrite += result.usage.cacheWrite;
-					total.cost += result.usage.cost;
-					total.turns += result.usage.turns;
+			const aggregateRoles = sumRoleCounts(childViews.map((view) => view.summary));
+			const aggregateToolCounts = sumToolCounts(childViews.map((view) => view.summary));
+			const aggregateMeta = (includeBreakdown: boolean) =>
+				formatMeta(aggregateRoles, aggregateToolCounts, includeBreakdown);
+
+			const totalUsage: UsageStats = {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: 0,
+				contextTokens: 0,
+				turns: 0,
+			};
+			for (const view of childViews) {
+				const usage = view.result.usage;
+				totalUsage.input += usage.input;
+				totalUsage.output += usage.output;
+				totalUsage.cacheRead += usage.cacheRead;
+				totalUsage.cacheWrite += usage.cacheWrite;
+				totalUsage.cost += usage.cost;
+				totalUsage.turns += usage.turns;
+			}
+
+			const appendExpandedChild = (
+				container: Container,
+				view: (typeof childViews)[number],
+				header: string,
+			): void => {
+				const r = view.result;
+				const finalOutput = view.summary.finalOutput;
+				const callStates = getCallStates(view.activity);
+				container.addChild(new Spacer(1));
+				container.addChild(new Text(header, 0, 0));
+				container.addChild(new Text(childMeta(view, true), 0, 0));
+				const activityLine = renderActivityLine(view, {
+					expanded: true,
+					finalOutputRendered: Boolean(finalOutput),
+				});
+				if (activityLine) container.addChild(new Text(activityLine, 0, 0));
+				container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
+				if (isFailedStatus(view.status) && r.errorMessage)
+					container.addChild(new Text(theme.fg("error", `Error: ${r.errorMessage}`), 0, 0));
+				if (r.terminationSignal)
+					container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
+				if (r.stderr.trim())
+					container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
+
+				for (const item of view.summary.displayItems) {
+					if (item.type === "toolCall") {
+						container.addChild(new Text(formatToolCallLine(item, callStates), 0, 0));
+					}
 				}
-				return total;
+
+				if (finalOutput) {
+					container.addChild(new Spacer(1));
+					container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
+				}
+
+				const usageStr = formatUsageStats(r.usage, r.model);
+				if (usageStr) container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
 			};
 
 			if (details.mode === "chain") {
-				const successCount = details.results.filter((result) => result.status === "completed").length;
-				const hasActive = details.results.some(
-					(result) => result.status === "pending" || result.status === "running",
+				const completedCount = childViews.filter((view) => view.status === "completed").length;
+				const activeView = childViews.find(
+					(view) => view.status === "pending" || view.status === "running",
 				);
-				let icon = theme.fg("error", "✗");
+				const failedView = [...childViews].reverse().find((view) => isFailedStatus(view.status));
+				const unknownView = childViews.find((view) => view.status === "unknown");
+				const hasActive = Boolean(activeView);
+				const currentView = activeView ?? failedView ?? childViews[childViews.length - 1];
+				const currentResult = currentView?.result;
+				const currentIndex = currentView ? childViews.indexOf(currentView) : -1;
+				const rawCurrentStep = currentResult?.step;
+				const currentStep =
+					typeof rawCurrentStep === "number" && rawCurrentStep > 0 ? rawCurrentStep : currentIndex + 1;
+				const configuredTotal =
+					typeof details.totalSteps === "number" && details.totalSteps > 0 ? details.totalSteps : 0;
+				const totalSteps = Math.max(configuredTotal, details.results.length, currentStep);
+				const statusLabel = activeView
+					? activeView.status === "pending"
+						? "pending"
+						: "running"
+					: failedView
+						? failedView.status === "aborted"
+							? "aborted"
+							: "failed"
+						: unknownView
+							? "unknown"
+							: "completed";
+				let icon = theme.fg("muted", "?");
 				if (hasActive) icon = theme.fg("warning", "⏳");
-				else if (successCount === details.results.length) icon = theme.fg("success", "✓");
+				else if (failedView) icon = theme.fg("error", "✗");
+				else if (!unknownView && completedCount === details.results.length) icon = theme.fg("success", "✓");
+				const stepSummary = currentResult
+					? `Step ${currentStep}/${totalSteps}: ${currentResult.agent} (${statusLabel}) · ${completedCount}/${totalSteps} completed`
+					: `0/${totalSteps} completed`;
 
 				if (expanded) {
 					const container = new Container();
@@ -1086,57 +1660,22 @@ export default function (pi: ExtensionAPI) {
 							icon +
 								" " +
 								theme.fg("toolTitle", theme.bold("chain ")) +
-								theme.fg("accent", `${successCount}/${details.results.length} steps`),
+								theme.fg("accent", stepSummary),
 							0,
 							0,
 						),
 					);
+					container.addChild(new Text(aggregateMeta(true), 0, 0));
 
-					for (const r of details.results) {
-						const rIcon = resultIcon(r);
-						const displayItems = getDisplayItems(r.messages);
-						const finalOutput = getFinalOutput(r.messages);
-
-						container.addChild(new Spacer(1));
-						container.addChild(
-							new Text(
-								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)} ${rIcon}`,
-								0,
-								0,
-							),
-						);
-						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
-						if (isFailedResult(r) && r.errorMessage)
-							container.addChild(new Text(theme.fg("error", `Error: ${r.errorMessage}`), 0, 0));
-						if (r.terminationSignal)
-							container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
-						if (r.stderr.trim())
-							container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
-
-						// Show tool calls
-						for (const item of displayItems) {
-							if (item.type === "toolCall") {
-								container.addChild(
-									new Text(
-										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
-										0,
-										0,
-									),
-								);
-							}
-						}
-
-						// Show final output as markdown
-						if (finalOutput) {
-							container.addChild(new Spacer(1));
-							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
-						}
-
-						const stepUsage = formatUsageStats(r.usage, r.model);
-						if (stepUsage) container.addChild(new Text(theme.fg("dim", stepUsage), 0, 0));
+					for (let childIndex = 0; childIndex < childViews.length; childIndex++) {
+						const view = childViews[childIndex];
+						const r = view.result;
+						const step = typeof r.step === "number" && r.step > 0 ? r.step : childIndex + 1;
+						const header = `${theme.fg("muted", `─── Step ${step}/${totalSteps}: `) + theme.fg("accent", r.agent)} ${resultIcon(view.status)}${resultStatusBadge(r, view.status)}`;
+						appendExpandedChild(container, view, header);
 					}
 
-					const usageStr = formatUsageStats(aggregateUsage(details.results));
+					const usageStr = formatUsageStats(totalUsage);
 					if (usageStr) {
 						container.addChild(new Spacer(1));
 						container.addChild(new Text(theme.fg("dim", `Total: ${usageStr}`), 0, 0));
@@ -1144,44 +1683,53 @@ export default function (pi: ExtensionAPI) {
 					return container;
 				}
 
-				// Collapsed view
 				let text =
 					icon +
 					" " +
 					theme.fg("toolTitle", theme.bold("chain ")) +
-					theme.fg("accent", `${successCount}/${details.results.length} steps`);
-				for (const r of details.results) {
-					const rIcon = resultIcon(r);
-					const displayItems = getDisplayItems(r.messages);
-					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)} ${rIcon}`;
-					if (displayItems.length === 0) {
-						const failed = isFailedResult(r);
-						const summary = failed ? getFailureSummary(r) : "(no output)";
-						text += `\n${theme.fg(failed ? "error" : "muted", summary)}`;
-					} else {
-						text += `\n${renderDisplayItems(displayItems, 5)}`;
-					}
+					theme.fg("accent", stepSummary) +
+					` · ${aggregateMeta(false)}`;
+				for (let childIndex = 0; childIndex < childViews.length; childIndex++) {
+					const view = childViews[childIndex];
+					const r = view.result;
+					const step = typeof r.step === "number" && r.step > 0 ? r.step : childIndex + 1;
+					text += `\n\n${theme.fg("muted", `─── Step ${step}/${totalSteps}: `)}${theme.fg("accent", r.agent)} ${resultIcon(view.status)}${resultStatusBadge(r, view.status)} · ${childMeta(view, false)}`;
+					text = appendChildSummary(text, view, {
+						expanded: false,
+						finalOutputRendered: false,
+						historyLimit: COLLAPSED_MULTI_ITEM_COUNT,
+					});
 				}
-				const usageStr = formatUsageStats(aggregateUsage(details.results));
+				const usageStr = formatUsageStats(totalUsage);
 				if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
 				text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 				return new Text(text, 0, 0);
 			}
 
 			if (details.mode === "parallel") {
-				const running = details.results.filter((result) => result.status === "running").length;
-				const pending = details.results.filter((result) => result.status === "pending").length;
-				const successCount = details.results.filter((result) => result.status === "completed").length;
-				const failCount = details.results.filter(isFailedResult).length;
+				const running = childViews.filter((view) => view.status === "running").length;
+				const pending = childViews.filter((view) => view.status === "pending").length;
+				const successCount = childViews.filter((view) => view.status === "completed").length;
+				const failedCount = childViews.filter((view) => view.status === "failed").length;
+				const abortedCount = childViews.filter((view) => view.status === "aborted").length;
+				const unknownCount = childViews.filter((view) => view.status === "unknown").length;
+				const failCount = failedCount + abortedCount;
+				const doneCount = details.results.length - running - pending;
 				const isRunning = running > 0 || pending > 0;
 				let icon = theme.fg("success", "✓");
 				if (isRunning) icon = theme.fg("warning", "⏳");
 				else if (failCount > 0) icon = theme.fg("warning", "◐");
-				const status = isRunning
-					? `${successCount + failCount}/${details.results.length} done, ${running} running, ${pending} pending`
+				else if (unknownCount > 0) icon = theme.fg("muted", "?");
+				let status = isRunning
+					? `${doneCount}/${details.results.length} done, ${running} running, ${pending} pending`
 					: `${successCount}/${details.results.length} tasks`;
+				if (!isRunning) {
+					if (failedCount > 0) status += `, ${failedCount} failed`;
+					if (abortedCount > 0) status += `, ${abortedCount} aborted`;
+					if (unknownCount > 0) status += `, ${unknownCount} unknown`;
+				}
 
-				if (expanded && !isRunning) {
+				if (expanded) {
 					const container = new Container();
 					container.addChild(
 						new Text(
@@ -1190,48 +1738,15 @@ export default function (pi: ExtensionAPI) {
 							0,
 						),
 					);
+					container.addChild(new Text(aggregateMeta(true), 0, 0));
 
-					for (const r of details.results) {
-						const rIcon = resultIcon(r);
-						const displayItems = getDisplayItems(r.messages);
-						const finalOutput = getFinalOutput(r.messages);
-
-						container.addChild(new Spacer(1));
-						container.addChild(
-							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${rIcon}`, 0, 0),
-						);
-						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
-						if (isFailedResult(r) && r.errorMessage)
-							container.addChild(new Text(theme.fg("error", `Error: ${r.errorMessage}`), 0, 0));
-						if (r.terminationSignal)
-							container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
-						if (r.stderr.trim())
-							container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
-
-						// Show tool calls
-						for (const item of displayItems) {
-							if (item.type === "toolCall") {
-								container.addChild(
-									new Text(
-										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
-										0,
-										0,
-									),
-								);
-							}
-						}
-
-						// Show final output as markdown
-						if (finalOutput) {
-							container.addChild(new Spacer(1));
-							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
-						}
-
-						const taskUsage = formatUsageStats(r.usage, r.model);
-						if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));
+					for (const view of childViews) {
+						const r = view.result;
+						const header = `${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${resultIcon(view.status)}${resultStatusBadge(r, view.status)}`;
+						appendExpandedChild(container, view, header);
 					}
 
-					const usageStr = formatUsageStats(aggregateUsage(details.results));
+					const usageStr = formatUsageStats(totalUsage);
 					if (usageStr) {
 						container.addChild(new Spacer(1));
 						container.addChild(new Text(theme.fg("dim", `Total: ${usageStr}`), 0, 0));
@@ -1239,28 +1754,21 @@ export default function (pi: ExtensionAPI) {
 					return container;
 				}
 
-				// Collapsed view (or still running)
-				let text = `${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`;
-				for (const r of details.results) {
-					const rIcon = resultIcon(r);
-					const displayItems = getDisplayItems(r.messages);
-					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`;
-					if (displayItems.length === 0) {
-						const failed = isFailedResult(r);
-						let summary = "(no output)";
-						if (r.status === "pending") summary = "(pending...)";
-						else if (r.status === "running") summary = "(running...)";
-						else if (failed) summary = getFailureSummary(r);
-						text += `\n${theme.fg(failed ? "error" : "muted", summary)}`;
-					} else {
-						text += `\n${renderDisplayItems(displayItems, 5)}`;
-					}
+				let text = `${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)} · ${aggregateMeta(false)}`;
+				for (const view of childViews) {
+					const r = view.result;
+					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${resultIcon(view.status)}${resultStatusBadge(r, view.status)} · ${childMeta(view, false)}`;
+					text = appendChildSummary(text, view, {
+						expanded: false,
+						finalOutputRendered: false,
+						historyLimit: COLLAPSED_MULTI_ITEM_COUNT,
+					});
 				}
 				if (!isRunning) {
-					const usageStr = formatUsageStats(aggregateUsage(details.results));
+					const usageStr = formatUsageStats(totalUsage);
 					if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
 				}
-				if (!expanded) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 				return new Text(text, 0, 0);
 			}
 
